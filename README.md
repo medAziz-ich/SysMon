@@ -131,6 +131,14 @@ pytest tests/ -v
 
 ---
 
+### TLS verification
+
+The agent always verifies the server certificate: against `ca_cert` if set,
+otherwise against the system trust store. To disable verification for a throwaway
+lab you must opt in explicitly with `"insecure_skip_verify": true` (never in production).
+
+---
+
 ## AI-Assisted Alert Analysis (optional)
 
 When an alert fires, the server can ask an LLM for a root-cause summary based
@@ -196,4 +204,6 @@ no role in day-to-day authentication.
 - Security headers (X-Frame-Options, CSP, HSTS)
 - Audit log of security-relevant events (logins, permission denials, CSRF/SSRF blocks)
 - Systemd hardening (non-root user, restricted capabilities)
-- SSL certificate verification in agent (via `ca_cert`)
+- SSL certificate verification in agent (fails closed; see TLS verification)
+- All dashboard/read API routes require an authenticated session (enforced by `tests/test_route_auth.py`)
+- Agents can only submit data for their own hostname; revoked agents cannot re-register

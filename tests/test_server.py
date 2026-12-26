@@ -29,6 +29,7 @@ os.environ.setdefault("SYSMON_ALERT_COOLDOWN",      "300")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 import server  # noqa: E402
+from app.security import _require_csrf as _csrf_dep  # noqa: E402
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -97,6 +98,35 @@ def _login(client, email="admin@sysmon.test", password="password123"):
     return client.post("/api/auth/login", data={
         "username": email, "password": password,
     })
+
+
+@pytest.fixture(autouse=True)
+def _legacy_authed_dashboard(request):
+    """
+    Dashboard routes now require a session + CSRF token (see test_security.py and
+    test_route_auth.py for the real auth/CSRF coverage). These legacy functional
+    tests exercise alert/metric/config logic, not auth, so they run with the
+    standard FastAPI dependency override standing in for a logged-in superuser.
+    Tests that exist to check the unauthenticated path opt out by name.
+    """
+    name = request.node.name
+    cls = request.node.cls.__name__ if request.node.cls else ""
+    if cls not in ("TestMetricsAPI", "TestHostConfig", "TestAlertEngine",
+                   "TestSpikeDetection", "TestSettings", "TestSimulation"):
+        yield
+        return
+    if any(w in name for w in ("unauth", "requires_auth")):
+        yield
+        return
+    from types import SimpleNamespace
+    fake = SimpleNamespace(id=uuid.uuid4(), email="admin@sysmon.test", is_active=True,
+                           is_superuser=True, is_approved=True, is_verified=True,
+                           display_name="Test Admin")
+    server.app.dependency_overrides[server.current_active_user] = lambda: fake
+    server.app.dependency_overrides[_csrf_dep] = lambda: None
+    yield
+    server.app.dependency_overrides.pop(server.current_active_user, None)
+    server.app.dependency_overrides.pop(_csrf_dep, None)
 
 
 @pytest.fixture
@@ -673,10 +703,12 @@ class TestAlertEngine:
         client, _, headers = agent
         client.put("/api/host-config/testhost", json={"cpu_threshold": 50.0})
         self._ingest(client, headers, "testhost", cpu=95.0, ram=20.0)
-        alerts = client.get("/api/alerts/testhost").json()
-        active = [a for a in alerts if a["status"] == "active"]
-        assert active
-        aid = active[0]["id"]
+        _c = sqlite3.connect(server.config.DB_PATH)
+        row = _c.execute("SELECT id FROM alert_history WHERE hostname='testhost' "
+                         "AND status='active' LIMIT 1").fetchone()
+        _c.close()
+        assert row
+        aid = row[0]
         # Unauthenticated acknowledge must fail
         r = client.post(f"/api/alerts/{aid}/acknowledge")
         assert r.status_code in (401, 403)

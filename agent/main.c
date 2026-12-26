@@ -40,17 +40,25 @@ char *register_url      = NULL;   /* derived: base_url + /register */
 char *reg_secret        = NULL;   /* registration secret from config */
 char *ca_cert_path      = NULL;   /* FIX #3 — path to server CA cert for SSL verification */
 char *queue_db_path     = NULL;   /* path to SQLite queue DB — configurable */
+bool  insecure_skip_verify = false; /* explicit opt-out of TLS verification (lab use only) */
 int   interval          = 60;
 int   max_buffer        = 1000;
 char  hostname[256];
 
 /* ── libcurl response buffer ── */
+#define MAX_RESPONSE_BYTES (64 * 1024)
 typedef struct { char *data; size_t size; } CurlBuf;
 
 static size_t curl_write_cb(void *ptr, size_t size, size_t nmemb, void *userdata) {
     CurlBuf *buf = userdata;
     size_t total = size * nmemb;
-    buf->data = realloc(buf->data, buf->size + total + 1);
+    /* Server responses here are tiny JSON bodies; cap them so a hostile or
+     * broken server cannot make the agent allocate unbounded memory. */
+    if (nmemb != 0 && total / nmemb != size) return 0;
+    if (total > MAX_RESPONSE_BYTES || buf->size > MAX_RESPONSE_BYTES - total) return 0;
+    char *grown = realloc(buf->data, buf->size + total + 1);
+    if (!grown) return 0;
+    buf->data = grown;
     memcpy(buf->data + buf->size, ptr, total);
     buf->size += total;
     buf->data[buf->size] = '\0';
@@ -82,7 +90,14 @@ void add_logmonitor(const char *name, const char *file, const char *regex_str) {
     LogMonitor *n = calloc(1, sizeof(LogMonitor));
     n->name = strdup(name);
     n->file = strdup(file);
-    regcomp(&n->regex, regex_str, REG_EXTENDED | REG_ICASE | REG_NOSUB);
+    int rc = regcomp(&n->regex, regex_str, REG_EXTENDED | REG_ICASE | REG_NOSUB);
+    if (rc != 0) {
+        char errbuf[128];
+        regerror(rc, &n->regex, errbuf, sizeof(errbuf));
+        fprintf(stderr, "Warning: invalid regex for log monitor '%s': %s\n", name, errbuf);
+        free(n->name); free(n->file); free(n);
+        return;
+    }
     n->next = log_monitors;
     log_monitors = n;
 }
@@ -158,25 +173,28 @@ void load_config(const char *path) {
     cJSON *j_token = cJSON_GetObjectItem(json, "auth_token");
     cJSON *j_reg   = cJSON_GetObjectItem(json, "registration_secret");
 
-    if (!j_url) {
-        fprintf(stderr, "Config missing required field: server_url\n");
+    if (!j_url || !cJSON_IsString(j_url) || !j_url->valuestring) {
+        fprintf(stderr, "Config missing required string field: server_url\n");
         cJSON_Delete(json);
         exit(1);
     }
     server_url = strdup(j_url->valuestring);
 
     /* auth_token is optional — may be absent on first run (agent will register) */
-    if (j_token && strlen(j_token->valuestring) > 0)
+    if (cJSON_IsString(j_token) && j_token->valuestring && strlen(j_token->valuestring) > 0)
         auth_token = strdup(j_token->valuestring);
 
     /* registration_secret is needed only if auth_token is absent */
-    if (j_reg)
+    if (cJSON_IsString(j_reg) && j_reg->valuestring)
         reg_secret = strdup(j_reg->valuestring);
 
     /* FIX #3 — load optional CA cert path for SSL peer verification */
     cJSON *j_ca = cJSON_GetObjectItem(json, "ca_cert");
     if (j_ca && j_ca->valuestring && strlen(j_ca->valuestring) > 0)
         ca_cert_path = strdup(j_ca->valuestring);
+
+    /* Explicit, loud opt-out of TLS verification (default: verify) */
+    insecure_skip_verify = cJSON_IsTrue(cJSON_GetObjectItem(json, "insecure_skip_verify"));
 
     /* Load optional queue DB path — defaults to /var/lib/sysmon-agent/queue.db */
     cJSON *j_qdb = cJSON_GetObjectItem(json, "queue_db");
@@ -205,16 +223,21 @@ void load_config(const char *path) {
     // disks, interfaces, services, logs...
     cJSON *arr;
     if ((arr = cJSON_GetObjectItem(json, "disk_paths")))
-        for (int i = 0; i < cJSON_GetArraySize(arr); i++)
-            add_stringlist(&disk_paths, cJSON_GetArrayItem(arr, i)->valuestring);
+        for (int i = 0; i < cJSON_GetArraySize(arr); i++) {
+            cJSON *it = cJSON_GetArrayItem(arr, i);
+            if (cJSON_IsString(it) && it->valuestring) add_stringlist(&disk_paths, it->valuestring);
+        }
 
     if ((arr = cJSON_GetObjectItem(json, "network_interfaces")))
-        for (int i = 0; i < cJSON_GetArraySize(arr); i++)
-            add_netiface(cJSON_GetArrayItem(arr, i)->valuestring);
+        for (int i = 0; i < cJSON_GetArraySize(arr); i++) {
+            cJSON *it = cJSON_GetArrayItem(arr, i);
+            if (cJSON_IsString(it) && it->valuestring) add_netiface(it->valuestring);
+        }
 
     if ((arr = cJSON_GetObjectItem(json, "services")))
         for (int i = 0; i < cJSON_GetArraySize(arr); i++) {
-            const char *svc = cJSON_GetArrayItem(arr, i)->valuestring;
+            cJSON *svc_item = cJSON_GetArrayItem(arr, i);
+            const char *svc = cJSON_IsString(svc_item) ? svc_item->valuestring : NULL;
             /* FIX #8 — validate service name before use in popen() shell command */
             int valid = 1;
             if (!svc || strlen(svc) == 0 || strlen(svc) >= 128) { valid = 0; }
@@ -230,11 +253,15 @@ void load_config(const char *path) {
     if ((arr = cJSON_GetObjectItem(json, "log_monitors"))) {
         for (int i = 0; i < cJSON_GetArraySize(arr); i++) {
             cJSON *item = cJSON_GetArrayItem(arr, i);
-            add_logmonitor(
-                cJSON_GetObjectItem(item, "name")->valuestring,
-                cJSON_GetObjectItem(item, "file")->valuestring,
-                cJSON_GetObjectItem(item, "regex")->valuestring
-            );
+            cJSON *jn = cJSON_GetObjectItem(item, "name");
+            cJSON *jf = cJSON_GetObjectItem(item, "file");
+            cJSON *jr = cJSON_GetObjectItem(item, "regex");
+            if (!cJSON_IsString(jn) || !cJSON_IsString(jf) || !cJSON_IsString(jr)
+                || !jn->valuestring || !jf->valuestring || !jr->valuestring) {
+                fprintf(stderr, "Warning: skipping malformed log_monitors entry %d\n", i);
+                continue;
+            }
+            add_logmonitor(jn->valuestring, jf->valuestring, jr->valuestring);
         }
     }
     cJSON_Delete(json);
@@ -316,11 +343,29 @@ char *get_service_status(const char *svc) {
     char cmd[256];
     snprintf(cmd, sizeof(cmd), "systemctl show -p ActiveState --value %s 2>/dev/null", svc);
     FILE *p = popen(cmd, "r");
+    if (!p) return strdup("unknown");
     char buf[64] = "unknown";
     { char *_r = fgets(buf, sizeof(buf), p); (void)_r; }
     pclose(p);
     buf[strcspn(buf, "\n")] = 0;
     return strdup(buf);
+}
+
+/* TLS policy — fail closed. Verification is always ON: against ca_cert if set,
+ * otherwise against the system trust store. It is only disabled when the
+ * operator explicitly sets "insecure_skip_verify": true (lab use only), because
+ * the registration secret and API key travel over this connection. */
+static void apply_tls_options(CURL *curl) {
+    if (insecure_skip_verify) {
+        fprintf(stderr, "WARNING: insecure_skip_verify=true — TLS verification DISABLED.\n");
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+        return;
+    }
+    if (ca_cert_path)
+        curl_easy_setopt(curl, CURLOPT_CAINFO, ca_cert_path);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
 }
 
 // ------------------- Queue & Sender -------------------
@@ -341,16 +386,7 @@ long send_payload(const char *payload) {
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
-    /* FIX #3 — verify server certificate when ca_cert is configured */
-    if (ca_cert_path) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO,        ca_cert_path);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    } else {
-        fprintf(stderr, "WARNING: ca_cert not set — SSL peer verification disabled.\n");
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    }
+    apply_tls_options(curl);
 
     CURLcode res = curl_easy_perform(curl);
     long code = 0;
@@ -385,7 +421,7 @@ bool auto_register(const char *config_path) {
     CURL *curl = curl_easy_init();
     if (!curl) { free(payload); return false; }
 
-    CurlBuf buf = { .data = malloc(1), .size = 0 };
+    CurlBuf buf = { .data = calloc(1, 1), .size = 0 };  /* zeroed: safe to print/parse even if empty */
     buf.data[0] = '\0';
 
     struct curl_slist *headers = NULL;
@@ -396,16 +432,7 @@ bool auto_register(const char *config_path) {
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER,     headers);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT,        15L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL,       1L);
-    /* FIX #3 — verify server certificate when ca_cert is configured */
-    if (ca_cert_path) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO,        ca_cert_path);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-    } else {
-        fprintf(stderr, "WARNING: ca_cert not set — SSL peer verification disabled.\n");
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-    }
+    apply_tls_options(curl);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION,  curl_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA,      &buf);
 

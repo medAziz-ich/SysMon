@@ -108,8 +108,10 @@ sudo systemctl enable sysmon-agent
 ## Running Tests
 
 ```bash
-pip install pytest pytest-asyncio httpx
-pytest tests/ -v
+cd server
+pip install -r requirements.txt pytest pytest-asyncio httpx
+SYSMON_DB=sysmon_test.db SYSMON_COOKIE_SECURE=0 SYSMON_DEFAULT_ADMIN_PASSWORD=ChangeMe1 \
+  python -m pytest ../tests/test_security.py ../tests/test_route_auth.py -v
 ```
 
 ---

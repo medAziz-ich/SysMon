@@ -1,11 +1,11 @@
 CC = gcc
-CFLAGS = -Wall -Wextra -O2 -g
+CFLAGS = -Wall -Wextra -O2 -g -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE
 LIBS = -lcurl -lpthread -lsqlite3
 
 all: sysmon-agent
 
 sysmon-agent: main.o cJSON.o queue.o
-	$(CC) $^ -o $@ $(LIBS)
+	$(CC) $^ -o $@ -pie -Wl,-z,relro,-z,now $(LIBS)
 
 main.o: main.c cJSON.h queue.h
 	$(CC) $(CFLAGS) -c main.c

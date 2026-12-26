@@ -40,7 +40,8 @@ from sqlalchemy.ext.asyncio import (AsyncSession, async_sessionmaker,
 from . import config
 from .agents import verify_agent
 from .ai_analysis import _run_ai_analysis
-from .alerting import (_check_smart_alerts, _fire_alert, _get_host_config,
+from .alerting import (_check_smart_alerts, _fire_alert, _get_baseline,
+                       _get_host_config,
                        _get_thresholds, _in_cooldown, _is_monitoring_enabled,
                        _metric_history, _record_alert, _resolve_alert,
                        _send_email_resend, _send_email_smtp, _ssrf_safe_post,
@@ -129,6 +130,11 @@ async def _create_default_admin() -> None:
     print("=" * 60)
 
 app = FastAPI(title="sysmon-server", lifespan=lifespan)
+
+# Applied to every dashboard/read route: metrics, logs and alerts contain
+# sensitive infrastructure and auth-log data, so they require a logged-in,
+# approved user (route-coverage test: tests/test_route_auth.py).
+_AUTHED = [Depends(current_active_user)]
 
 # ── Admin: User management ────────────────────────────────────────────────────
 @app.get("/api/admin/users", response_model=list[UserAdminInfo],
@@ -468,7 +474,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         ws_manager.disconnect(websocket)
 
 # ── Baseline / anomaly API ─────────────────────────────────────────────────────
-@app.get("/api/baseline/{hostname}")
+@app.get("/api/baseline/{hostname}", dependencies=_AUTHED)
 def get_baseline(hostname: str) -> dict:
     """
     Return the statistical baseline (mean ± std dev) for a host.
@@ -766,11 +772,19 @@ async def register(body: RegisterRequest, request: Request) -> dict:
     conn = sqlite3.connect(config.DB_PATH)
     conn.row_factory = sqlite3.Row
     existing = conn.execute(
-        "SELECT id FROM api_keys WHERE agent_name=?", (agent_name,)).fetchone()
+        "SELECT id, enabled FROM api_keys WHERE agent_name=?", (agent_name,)).fetchone()
+    if existing and not existing["enabled"]:
+        # A key revoked by an admin stays revoked: re-registering with the
+        # shared secret must not silently bring it back.
+        conn.close()
+        _audit("agent", "registration_rejected", agent_name,
+               "Re-registration of a revoked agent")
+        raise HTTPException(status_code=403,
+                            detail="Agent was revoked; an admin must re-enable it.")
     raw_key  = secrets.token_hex(32)
     key_hash = _hash(raw_key)
     if existing:
-        conn.execute("UPDATE api_keys SET key_hash=?, enabled=1 WHERE agent_name=?",
+        conn.execute("UPDATE api_keys SET key_hash=? WHERE agent_name=?",
                      (key_hash, agent_name))
     else:
         conn.execute("INSERT INTO api_keys (agent_name, key_hash) VALUES (?, ?)",
@@ -801,6 +815,16 @@ async def ingest(request: Request, agent=Depends(verify_agent)) -> dict:
             raise HTTPException(status_code=422, detail="ram_percent must be a number.")
         if not isinstance(body.get("hostname"), str):
             raise HTTPException(status_code=422, detail="hostname must be a string.")
+
+    # An agent may only report data for its own identity. Without this, one
+    # compromised agent could write metrics/log events (and trigger or hide
+    # alerts) under any other host's name.
+    if raw_hostname and str(raw_hostname) != agent["agent_name"]:
+        _audit(agent["agent_name"], "ingest_hostname_mismatch", str(raw_hostname),
+               "Agent tried to submit data for another hostname")
+        raise HTTPException(status_code=403,
+                            detail="hostname does not match the authenticated agent.")
+    body["hostname"] = agent["agent_name"]
 
     purge_old_data()
 
@@ -850,7 +874,7 @@ async def ingest(request: Request, agent=Depends(verify_agent)) -> dict:
 
 # ── Alert threshold API ───────────────────────────────────────────────────────
 # ── Host config API (thresholds + monitoring + tags) ─────────────────────────
-@app.get("/api/host-config/{hostname}", response_model=HostConfigResponse,
+@app.get("/api/host-config/{hostname}", dependencies=_AUTHED, response_model=HostConfigResponse,
          summary="Get per-host alert thresholds and config", tags=["config"])
 def get_host_config(hostname: str) -> dict:
     """Return one host's effective alert thresholds and monitoring flag."""
@@ -905,7 +929,7 @@ async def set_host_config(hostname: str, body: HostConfigUpdate,
     return _get_host_config(hostname)
 
 # Legacy endpoint — kept for backward compat
-@app.get("/api/thresholds/{hostname}")
+@app.get("/api/thresholds/{hostname}", dependencies=_AUTHED)
 def get_thresholds(hostname: str) -> dict:
     """Legacy alias for get_host_config, kept for backward compatibility."""
     cfg = _get_host_config(hostname)
@@ -954,7 +978,7 @@ def delete_host(hostname: str,
     ws_manager.broadcast_sync({"type": "host_deleted", "hostname": hostname})
     return {"status": "deleted", "hostname": hostname}
 
-@app.get("/api/alerts/{hostname}", response_model=list[AlertResponse],
+@app.get("/api/alerts/{hostname}", dependencies=_AUTHED, response_model=list[AlertResponse],
          summary="Alert history for a host", tags=["alerts"])
 def get_alerts(hostname: str, limit: int = 50, status: str = "") -> list[dict]:
     """List alert history for one host, optionally filtered by status."""
@@ -1009,7 +1033,7 @@ async def acknowledge_alert(
         raise HTTPException(status_code=404, detail="Alert not found or already resolved.")
     return {"status": "acknowledged", "id": alert_id, "by": user}
 
-@app.get("/api/alerts/{alert_id}/analysis")
+@app.get("/api/alerts/{alert_id}/analysis", dependencies=_AUTHED)
 def get_alert_analysis(alert_id: int) -> dict:
     """
     Return the AI analysis for a specific alert.
@@ -1039,7 +1063,7 @@ def get_alert_analysis(alert_id: int) -> dict:
         })
     return {"status": "ready", "ai_analysis": analysis}
 
-@app.get("/api/alerts", response_model=list[AlertResponse],
+@app.get("/api/alerts", dependencies=_AUTHED, response_model=list[AlertResponse],
          summary="All active alerts across all hosts", tags=["alerts"])
 def get_all_alerts(limit: int = 100, status: str = "") -> list[dict]:
     """List alert history across every host, optionally filtered by status."""
@@ -1077,7 +1101,7 @@ def _fmt_alert(r) -> dict:
     }
 
 # ── Settings API ──────────────────────────────────────────────────────────────
-@app.get("/api/settings",
+@app.get("/api/settings", dependencies=_AUTHED,
          summary="Get notification and alert settings", tags=["settings"])
 def api_get_settings() -> dict:
     """Return current notification settings, with secrets masked."""
@@ -1296,7 +1320,7 @@ async def clear_simulated(hostname: str,
     return {"status": "cleared"}
 
 # ── Dashboard API ─────────────────────────────────────────────────────────────
-@app.get("/api/hosts", response_model=list[HostSummary],
+@app.get("/api/hosts", dependencies=_AUTHED, response_model=list[HostSummary],
          summary="List all monitored hosts", tags=["metrics"])
 def api_hosts() -> list[dict]:
     """List every known host with its online status and tags."""
@@ -1324,7 +1348,7 @@ def api_hosts() -> list[dict]:
         })
     return result
 
-@app.get("/api/metrics/{hostname}", response_model=list[MetricSample],
+@app.get("/api/metrics/{hostname}", dependencies=_AUTHED, response_model=list[MetricSample],
          summary="Time-series metrics for a host", tags=["metrics"])
 def api_metrics(hostname: str, hours: int = 3) -> list[dict]:
     """Return recent metrics samples for one host."""
@@ -1344,7 +1368,7 @@ def api_metrics(hostname: str, hours: int = 3) -> list[dict]:
                         "network": raw.get("network", []), "services": raw.get("services", [])})
     return result
 
-@app.get("/api/logs/{hostname}", response_model=list[LogEvent],
+@app.get("/api/logs/{hostname}", dependencies=_AUTHED, response_model=list[LogEvent],
          summary="Recent log events for a host", tags=["logs"])
 def api_logs(hostname: str, limit: int = 200) -> list[dict]:
     """Return recent log events for one host."""
@@ -1359,7 +1383,7 @@ def api_logs(hostname: str, limit: int = 200) -> list[dict]:
     return [{"id": r["id"], "hostname": r["hostname"], "timestamp": r["timestamp"],
              "source": r["source"], "message": r["message"]} for r in rows]
 
-@app.get("/api/latest/{hostname}")
+@app.get("/api/latest/{hostname}", dependencies=_AUTHED)
 def api_latest(hostname: str) -> dict:
     """Return the most recent metrics snapshot for one host."""
     conn = sqlite3.connect(config.DB_PATH)
